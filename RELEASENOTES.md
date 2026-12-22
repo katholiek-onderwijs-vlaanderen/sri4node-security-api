@@ -1,5 +1,16 @@
 # Release Notes
 
+## v3.0.0 (unreleased)
+
+For sri4node `experiment/openapi` (Bun, Hono, Bun.sql) only: it does not work with sri4node 2.3.x anymore.
+
+* the instances of an api tell each other to clear their caches of raw urls (`securityDbCheckMethod` `CacheRawListResults` or `CacheRawResults`) with `db.listen` and `tx.notify` of sri4node instead of `pg-listener` (which needs pg-promise)
+  * the NOTIFY is now sent in the transaction of the request, so it is only delivered when the change is committed (before, it was sent on the pool, so possibly before the commit, and also when the transaction was rolled back)
+  * after a reconnect of the LISTEN connection the caches are cleared, because notifications sent while it was down are lost
+  * the process does not exit anymore when the LISTEN connection can not be (re)established: sri4node (Bun.sql) keeps reconnecting
+* new `close()` (called by sri4node when the server is closed) stops listening
+* removed `js/pglistener.js`, which was not used anymore
+
 
 ## v2.3.15 (12-11-2026)
 

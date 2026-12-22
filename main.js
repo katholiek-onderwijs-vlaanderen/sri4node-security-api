@@ -1,13 +1,13 @@
 const { SriError, utils: sri4nodeUtils, error, debug } = require('sri4node');
-const { PgListener } = require('pg-listener');
 
 const utils = require('./js/utils');
 
 const { parseResource } = sri4nodeUtils;
 
 
-const pgListenerChannel = 'sri4node-security-api'; // LISTEN - channel name
-const pgListenerMsg = 'clearMem';
+// the instances of an api clear their caches of raw urls when one of them changed a resource
+const listenChannel = 'sri4node-security-api'; // LISTEN - channel name
+const clearCachesMsg = 'clearMem';
 
 /**
  * @typedef {import('sri4node')} TSri4Node
@@ -29,71 +29,54 @@ module.exports = function (pluginConfig, sri4node) {
     throw new Error('security plugin config error: oauthPlugin property is missing');
   }
 
-  const sendNotification = async function () {
+  /**
+   * An afterInsert/afterUpdate/afterDelete hook: tells all instances (this one included) to clear
+   * their caches of raw urls. The NOTIFY is sent in the transaction of the request, so it is only
+   * delivered when the change is committed (and not at all when it is rolled back).
+   */
+  const sendNotification = async function (tx) {
     try {
-        await db.none('NOTIFY ${channel:name}, ${payload}', { channel: pgListenerChannel, payload: pgListenerMsg })
-    } catch(err) { // unlikely to ever happen
-        error('sri-security | pglistener - failed to Notify:');
-        error(err);
+      await tx.notify(listenChannel, clearCachesMsg);
+    } catch (err) { // unlikely to ever happen
+      error('sri-security | failed to NOTIFY:');
+      error(err);
     }
-}
+  };
 
   let security;
-  let db;
-  let pglistener;
+  /** @type {import('sri4node').TListenSubscription | undefined} */
+  let listenSubscription;
   return {
     /**
-     * 
+     *
      * @param {TSriConfig} _sriConfig
-     * @param {*} dbIn
+     * @param {import('sri4node').TSriDatabase} db
      */
-    init: function (_sriConfig, dbIn) {
-      db = dbIn;
+    init: async function (_sriConfig, db) {
       security = require('./js/security')(pluginConfig, sri4node);
       if ( pluginConfig.securityDbCheckMethod === 'CacheRawListResults' ||
             pluginConfig.securityDbCheckMethod === 'CacheRawResults' ) {
-
-        const pgp = db.$config.pgp;
-        pglistener = new PgListener({pgp, db,
-          retryAll: {
-            delay: s => 5 ** (s.index + 1), // Exponential delays: 5, 25, 125, 625, 3125 ms
-            // retry: default is inifite, which is what we want
-          }
-        }
-        );
-
-        const events = {
-          onMessage(msg) {
-            if (msg.channel === pgListenerChannel && msg.payload === pgListenerMsg) {
-              debug('sri-security', 'pglistener - received notification to clear raw url caches, clearing caches now.');
+        let listenCount = 0;
+        // sri4node reconnects the LISTEN connection itself when it drops, and then calls onListen again
+        listenSubscription = await db.listen(
+          listenChannel,
+          (payload) => {
+            if (payload === clearCachesMsg) {
+              debug('sri-security', 'LISTEN - received notification to clear raw url caches, clearing caches now.');
               security.clearRawUrlCaches();
             }
           },
-          onConnect() {
-            debug('sri-security', 'pglistener - successfully connected and listening.');
+          () => {
+            listenCount += 1;
+            if (listenCount === 1) {
+              debug('sri-security', 'LISTEN - listening.');
+            } else {
+              // notifications sent while the connection was down are lost: clear the caches to be safe
+              debug('sri-security', 'LISTEN - listening again after a reconnect, clearing raw url caches.');
+              security.clearRawUrlCaches();
+            }
           },
-          onDisconnect(err) {
-            debug('sri-security', 'pglistener - disconnected.');
-            error(err);
-          },
-          onFailedReconnect(err) {
-            error('sri-security | pglistener - failed to reconnect:');
-            error(err);
-            process.exit(1); // in case of failed reconnect, exit process to be able to restart with a clean slate (and hopefully successful connection)
-          }
-        };
-
-        pglistener.listen([pgListenerChannel], events)
-          .then(_result => {
-            // Successful Initial Connection;
-            debug('sri-security', 'pglistener - successfully connected and listening.');
-          })
-          .catch(err => {
-            // Log the error but don't exit - pg-listener will keep retrying
-            error('sri-security | pglistener - failed initial connection, will keep retrying:');
-            error(err);
-            process.exit(1); // in case of failed initial connection, exit process to be able to restart with a clean slate (and hopefully successful connection)
-          });
+        );
       }
 
       if (pluginConfig.optimisation === undefined) {
@@ -114,7 +97,7 @@ module.exports = function (pluginConfig, sri4node) {
 
     install: async function (sriConfig, db) {
 
-      this.init(sriConfig, db);
+      await this.init(sriConfig, db);
 
       const listRequestOptimization = async function(tx, sriRequest) {
         if (!sriRequest.isBatchPart===true) {
@@ -302,6 +285,13 @@ module.exports = function (pluginConfig, sri4node) {
     allowedCheckWithRawAndIsPartOfBatch: function (tx, sriRequest, elements) { return security.allowedCheckWithRawAndIsPartOfBatch(tx, sriRequest, elements) },    
     getOauthValve: () => pluginConfig.oauthPlugin,
     getBaseUrl: () => security.getBaseUrl(),
+
+    close: async function () {
+      if (listenSubscription) {
+        await listenSubscription.unlisten();
+        listenSubscription = undefined;
+      }
+    },
 
     // NOT intented for public usage, only used by beveiliging_nodejs
     handleNotAllowed: function (sriRequest) { return security.handleNotAllowed(sriRequest) }
